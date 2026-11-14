@@ -113,6 +113,8 @@ final class BatteryBypassTests: XCTestCase {
         XCTAssertTrue(script.contains("/usr/local/bin/coreease-helper"))
         XCTAssertTrue(script.contains("sudoers.d"))
         XCTAssertTrue(script.contains("CHTE"))
+        XCTAssertTrue(script.contains("export PATH="))
+        XCTAssertTrue(script.contains("visudo -c"))
     }
 
     func testIsHelperInstalledDoesNotCrash() {

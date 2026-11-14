@@ -148,14 +148,7 @@ final class ProcessViewModel: ObservableObject {
     }
 
     func installSMCHelper() {
-        let script = AppleSiliconSMCController.shared.generateHelperInstallScript()
-        let tempPath = "/tmp/install_coreease_helper.sh"
-        try? script.write(toFile: tempPath, atomically: true, encoding: .utf8)
-        let appleScript = "do shell script \"bash \(tempPath)\" with administrator privileges"
-        var error: NSDictionary?
-        if let scriptObj = NSAppleScript(source: appleScript) {
-            _ = scriptObj.executeAndReturnError(&error)
-        }
+        _ = AppleSiliconSMCController.shared.installHelper()
         evaluateBypass()
     }
 

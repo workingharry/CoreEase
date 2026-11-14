@@ -96,9 +96,11 @@ public final class AppleSiliconSMCController: SMCChargingControllerProtocol, @un
         return """
         #!/bin/bash
         set -e
+        export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         echo "Installing CoreEase Privileged SMC Helper..."
         cat << 'EOF' > /tmp/coreease-helper.sh
         #!/bin/bash
+        export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         ACTION=$1
         if [ "$ACTION" = "off" ]; then
             which battery >/dev/null 2>&1 && battery charging off && exit 0
@@ -116,8 +118,29 @@ public final class AppleSiliconSMCController: SMCChargingControllerProtocol, @un
         sudo mkdir -p /private/etc/sudoers.d
         echo "%admin ALL=(ALL) NOPASSWD: /usr/local/bin/coreease-helper" | sudo tee /private/etc/sudoers.d/coreease-helper > /dev/null
         sudo chmod 440 /private/etc/sudoers.d/coreease-helper
+        sudo visudo -c -f /private/etc/sudoers.d/coreease-helper || (sudo rm -f /private/etc/sudoers.d/coreease-helper && exit 1)
         echo "✅ CoreEase Helper installed successfully!"
         """
+    }
+
+    @discardableResult
+    public func installHelper() -> Bool {
+        let script = generateHelperInstallScript()
+        let tempPath = NSTemporaryDirectory() + "install_coreease_helper_\(UUID().uuidString).sh"
+        defer {
+            try? FileManager.default.removeItem(atPath: tempPath)
+        }
+        do {
+            try script.write(toFile: tempPath, atomically: true, encoding: .utf8)
+            let appleScript = "do shell script \"bash \\\"\(tempPath)\\\"\" with administrator privileges"
+            var error: NSDictionary?
+            if let scriptObj = NSAppleScript(source: appleScript) {
+                _ = scriptObj.executeAndReturnError(&error)
+            }
+        } catch {
+            return false
+        }
+        return isHelperInstalled()
     }
 
     public func setChargingInhibited(_ inhibited: Bool) -> Result<Void, SMCError> {

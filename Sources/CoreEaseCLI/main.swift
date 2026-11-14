@@ -112,16 +112,9 @@ struct CoreEaseCLI {
                     print("❌ Failed to restore charging: \(err.localizedDescription)")
                 }
             case "install-helper":
-                let script = AppleSiliconSMCController.shared.generateHelperInstallScript()
-                let tempPath = "/tmp/install_coreease_helper.sh"
-                try? script.write(toFile: tempPath, atomically: true, encoding: .utf8)
                 print("🔒 Running installer with administrator privileges...")
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                proc.arguments = ["-e", "do shell script \"bash \(tempPath)\" with administrator privileges"]
-                try? proc.run()
-                proc.waitUntilExit()
-                if AppleSiliconSMCController.shared.isHelperInstalled() {
+                let success = AppleSiliconSMCController.shared.installHelper()
+                if success {
                     print("✅ CoreEase SMC Helper installed successfully.")
                 } else {
                     print("❌ Helper installation failed or cancelled.")
