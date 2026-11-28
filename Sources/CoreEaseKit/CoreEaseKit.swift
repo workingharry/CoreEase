@@ -219,48 +219,141 @@ public final class CPUThrottler: @unchecked Sendable {
     }
 }
 
-/// Process Monitor to retrieve active CPU consumers
-public final class ProcessMonitor: Sendable {
+/// Process Monitor to retrieve active CPU consumers via Darwin libproc
+public final class ProcessMonitor: @unchecked Sendable {
     public static let shared = ProcessMonitor()
 
-    public init() {}
+    private struct Sample {
+        let totalNs: UInt64
+        let timestamp: Date
+    }
+
+    private let lock = NSLock()
+    private var previousSamples: [Int32: Sample] = [:]
+    private let excludedNames: Set<String>
+    private let timebaseNumer: Double
+    private let timebaseDenom: Double
+
+    internal var trackedPIDCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return previousSamples.count
+    }
+
+    public init(excludedNames: Set<String> = ["coreease-cli"]) {
+        self.excludedNames = excludedNames
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        self.timebaseNumer = Double(info.numer)
+        self.timebaseDenom = info.denom == 0 ? 1.0 : Double(info.denom)
+    }
+
+    internal static func calculateCPUPercent(
+        previousTotalNs: UInt64,
+        currentTotalNs: UInt64,
+        wallDeltaSeconds: Double
+    ) -> Double {
+        guard wallDeltaSeconds > 0, currentTotalNs >= previousTotalNs else {
+            return 0.0
+        }
+        let cpuDeltaNs = Double(currentTotalNs - previousTotalNs)
+        let percent = (cpuDeltaNs / 1_000_000_000.0) / wallDeltaSeconds * 100.0
+        return percent.isFinite ? percent : 0.0
+    }
+
+    private func resolveProcessName(pid: Int32) -> String? {
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+        if pathLen > 0 {
+            let fullPath = String(cString: pathBuffer)
+            let name = (fullPath as NSString).lastPathComponent
+            if !name.isEmpty {
+                return name
+            }
+        }
+
+        var bsdInfo = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let bsdRet = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize)
+        guard bsdRet == bsdSize else {
+            return nil
+        }
+
+        let name = withUnsafeBytes(of: bsdInfo.pbi_name) { rawBuffer -> String in
+            let bytes = rawBuffer.bindMemory(to: CChar.self)
+            guard let base = bytes.baseAddress else { return "" }
+            let maxLen = bytes.count
+            let len = strnlen(base, maxLen)
+            return String(decoding: UnsafeRawBufferPointer(start: base, count: len), as: UTF8.self)
+        }
+        return name.isEmpty ? nil : name
+    }
 
     /// Fetches top active processes with their current CPU usage
     public func getTopProcesses(limit: Int = 40) -> [TrackedProcess] {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/ps")
-        task.arguments = ["-Aceo", "pid,%cpu,comm", "-r"]
+        guard limit > 0 else { return [] }
 
-        let pipe = Pipe()
-        task.standardOutput = pipe
+        let estimatedBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard estimatedBytes > 0 else { return [] }
 
-        do {
-            try task.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
+        let pidStride = MemoryLayout<pid_t>.size
+        let capacity = Int(estimatedBytes) / pidStride + 32
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let actualBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(capacity * pidStride))
+        guard actualBytes > 0 else { return [] }
 
-            guard let output = String(data: data, encoding: .utf8) else { return [] }
-            let lines = output.components(separatedBy: "\n").dropFirst()
+        let pidCount = Int(actualBytes) / pidStride
+        let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
 
-            var results: [TrackedProcess] = []
-            for line in lines {
-                let parts = line.trimmingCharacters(in: .whitespaces)
-                    .split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-                if parts.count >= 3,
-                   let pid = Int32(parts[0]),
-                   let cpu = Double(parts[1]) {
-                    let fullPath = String(parts[2])
-                    let name = (fullPath as NSString).lastPathComponent
-                    if pid > 0 && name != "ps" && name != "coreease-cli" {
-                        let tier = ProcessSafetyEvaluator.evaluate(name: name)
-                        results.append(TrackedProcess(pid: pid, name: name, cpuUsage: cpu, safetyTier: tier))
-                    }
-                }
-                if results.count >= limit { break }
+        var seenPIDs = Set<Int32>()
+        seenPIDs.reserveCapacity(pidCount)
+        var results: [TrackedProcess] = []
+        results.reserveCapacity(pidCount)
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        for i in 0..<pidCount {
+            let pid = pids[i]
+            guard pid > 0, !seenPIDs.contains(pid) else { continue }
+            seenPIDs.insert(pid)
+
+            var taskInfo = proc_taskinfo()
+            let taskRet = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, taskInfoSize)
+            guard taskRet == taskInfoSize else { continue }
+
+            guard let name = resolveProcessName(pid: pid), !excludedNames.contains(name) else {
+                continue
             }
-            return results
-        } catch {
-            return []
+
+            let now = Date()
+            let rawTicks = taskInfo.pti_total_user &+ taskInfo.pti_total_system
+            let currentTotalNs = UInt64(Double(rawTicks) * timebaseNumer / timebaseDenom)
+
+            let cpuPercent: Double
+            if let prev = previousSamples[pid] {
+                let wallDelta = now.timeIntervalSince(prev.timestamp)
+                cpuPercent = Self.calculateCPUPercent(
+                    previousTotalNs: prev.totalNs,
+                    currentTotalNs: currentTotalNs,
+                    wallDeltaSeconds: wallDelta
+                )
+            } else {
+                cpuPercent = 0.0
+            }
+
+            previousSamples[pid] = Sample(totalNs: currentTotalNs, timestamp: now)
+
+            let tier = ProcessSafetyEvaluator.evaluate(name: name)
+            results.append(TrackedProcess(pid: pid, name: name, cpuUsage: cpuPercent, safetyTier: tier))
         }
+
+        previousSamples = previousSamples.filter { seenPIDs.contains($0.key) }
+
+        results.sort { $0.cpuUsage > $1.cpuUsage }
+        if results.count > limit {
+            return Array(results.prefix(limit))
+        }
+        return results
     }
 }
