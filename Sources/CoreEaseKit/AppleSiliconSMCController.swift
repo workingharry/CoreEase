@@ -95,30 +95,79 @@ public final class AppleSiliconSMCController: SMCChargingControllerProtocol, @un
     public func generateHelperInstallScript() -> String {
         return """
         #!/bin/bash
-        set -e
-        export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        set -euo pipefail
+        # SECURITY: only trust system directories here. /opt/homebrew/bin and
+        # other package-manager paths are writable by the logged-in user
+        # (no sudo needed), so they must never be searched by code that is
+        # about to run with root privileges via the AppleScript elevation
+        # below -- a compromised user account could otherwise plant a
+        # malicious "mv"/"chmod"/"chown" shim there and get it executed as root.
+        export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
         echo "Installing CoreEase Privileged SMC Helper..."
-        cat << 'EOF' > /tmp/coreease-helper.sh
+
+        # SECURITY: never write to a predictable path inside the
+        # world-writable /tmp directory. A local attacker could pre-create a
+        # symlink at a guessable name (e.g. /tmp/coreease-helper.sh) pointing
+        # at an arbitrary file; when this root-elevated script "writes" to
+        # that name it would instead overwrite the symlink's target as root.
+        # mktemp hands back a unique, pre-created, non-symlink path instead.
+        HELPER_TMP="$(mktemp /tmp/coreease-helper.XXXXXXXX)"
+        trap 'rm -f "$HELPER_TMP"' EXIT
+
+        cat << 'EOF' > "$HELPER_TMP"
         #!/bin/bash
-        export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
         ACTION=$1
+
+        # SECURITY: this helper itself runs as root (invoked only via the
+        # tightly-scoped sudoers rule below). Before executing any
+        # "battery"/"smc" binary resolved from a user-writable package
+        # manager directory, verify it is owned by root. This stops a
+        # non-root local compromise from planting a fake battery/smc tool
+        # in e.g. ~/.local/bin or /opt/homebrew/bin and having it run as
+        # root the next time CoreEase toggles charging.
+        is_root_owned() {
+            [ "$(stat -f '%u' "$1" 2>/dev/null)" = "0" ]
+        }
+        run_if_root_owned() {
+            local resolved
+            resolved="$(command -v "$1" 2>/dev/null)" || return 1
+            is_root_owned "$resolved" || return 1
+            shift
+            "$resolved" "$@"
+        }
+
         if [ "$ACTION" = "off" ]; then
-            which battery >/dev/null 2>&1 && battery charging off && exit 0
-            which smc >/dev/null 2>&1 && (smc -k CHTE -w 01000000 || (smc -k CH0B -w 02 && smc -k CH0C -w 02)) && exit 0
+            run_if_root_owned battery charging off && exit 0
+            run_if_root_owned smc -k CHTE -w 01000000 && exit 0
+            run_if_root_owned smc -k CH0B -w 02 && run_if_root_owned smc -k CH0C -w 02 && exit 0
         elif [ "$ACTION" = "on" ]; then
-            which battery >/dev/null 2>&1 && battery charging on && exit 0
-            which smc >/dev/null 2>&1 && (smc -k CHTE -w 00000000 || (smc -k CH0B -w 00 && smc -k CH0C -w 00)) && exit 0
+            run_if_root_owned battery charging on && exit 0
+            run_if_root_owned smc -k CHTE -w 00000000 && exit 0
+            run_if_root_owned smc -k CH0B -w 00 && run_if_root_owned smc -k CH0C -w 00 && exit 0
         fi
         exit 1
         EOF
         sudo mkdir -p /usr/local/bin
-        sudo mv /tmp/coreease-helper.sh /usr/local/bin/coreease-helper
+        sudo mv "$HELPER_TMP" /usr/local/bin/coreease-helper
         sudo chmod 755 /usr/local/bin/coreease-helper
         sudo chown root:wheel /usr/local/bin/coreease-helper
+
         sudo mkdir -p /private/etc/sudoers.d
-        echo "%admin ALL=(ALL) NOPASSWD: /usr/local/bin/coreease-helper" | sudo tee /private/etc/sudoers.d/coreease-helper > /dev/null
+        # SECURITY: scope the passwordless rule to the exact two
+        # invocations CoreEase ever issues (coreease-helper on /
+        # coreease-helper off) instead of the whole binary with any
+        # argument, so the NOPASSWD grant cannot be repurposed for
+        # anything else even if another CoreEase bug let an attacker
+        # control arguments.
+        SUDOERS_TMP="$(mktemp /tmp/coreease-sudoers.XXXXXXXX)"
+        trap 'rm -f "$SUDOERS_TMP"' EXIT
+        echo "%admin ALL=(ALL) NOPASSWD: /usr/local/bin/coreease-helper on, /usr/local/bin/coreease-helper off" > "$SUDOERS_TMP"
+        chmod 440 "$SUDOERS_TMP"
+        sudo visudo -c -f "$SUDOERS_TMP" || (rm -f "$SUDOERS_TMP" && exit 1)
+        sudo mv "$SUDOERS_TMP" /private/etc/sudoers.d/coreease-helper
+        sudo chown root:wheel /private/etc/sudoers.d/coreease-helper
         sudo chmod 440 /private/etc/sudoers.d/coreease-helper
-        sudo visudo -c -f /private/etc/sudoers.d/coreease-helper || (sudo rm -f /private/etc/sudoers.d/coreease-helper && exit 1)
         echo "✅ CoreEase Helper installed successfully!"
         """
     }

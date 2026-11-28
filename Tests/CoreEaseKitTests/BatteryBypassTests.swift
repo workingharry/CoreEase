@@ -115,6 +115,16 @@ final class BatteryBypassTests: XCTestCase {
         XCTAssertTrue(script.contains("CHTE"))
         XCTAssertTrue(script.contains("export PATH="))
         XCTAssertTrue(script.contains("visudo -c"))
+
+        // Security regressions to guard against:
+        // 1. The outer (root-elevated) installer must never search a
+        //    user-writable package-manager directory before system paths.
+        XCTAssertFalse(script.contains("export PATH=\"/opt/homebrew/bin"))
+        // 2. The NOPASSWD sudoers grant must be scoped to the exact two
+        //    sub-commands CoreEase issues, not the whole binary with any args.
+        XCTAssertTrue(script.contains("coreease-helper on, /usr/local/bin/coreease-helper off"))
+        // 3. No predictable /tmp filename should ever be written to directly.
+        XCTAssertFalse(script.contains("> /tmp/coreease-helper.sh"))
     }
 
     func testIsHelperInstalledDoesNotCrash() {
