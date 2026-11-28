@@ -56,10 +56,11 @@ final class ProcessViewModel: ObservableObject {
     @Published var bypassConfig = PowerBypassConfig()
     @Published var directPowerMode: DirectPowerMode = .disabled
 
-    private var timer: AnyCancellable?
+    private var timer: Timer?
     private let policyStore = ThrottlePolicyStore.shared
     private var suppressionEngine = AutoSuppressionEngine()
     private var bypassEngine = BatteryBypassEngine(controller: AppleSiliconSMCController.shared)
+    private var ecoClampedPIDs: Set<Int32> = []
 
     var isAutoSuppressionActive: Bool {
         return autoSuppressConfig.enabled && !autoSuppressedPIDs.isEmpty
@@ -72,13 +73,20 @@ final class ProcessViewModel: ObservableObject {
 
         refresh()
 
-        timer = Timer.publish(every: 2.5, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in
+        let refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
                 if self?.autoRefresh == true {
                     self?.refresh()
                 }
             }
+        }
+        // ENERGY: a generous tolerance (20% of the interval) lets the OS batch
+        // this timer's wakeup with other nearby-scheduled system timers instead
+        // of waking the CPU at an exact, isolated instant every 2.5s. This is
+        // the standard Apple-recommended way to let a background poll coexist
+        // with the system's power-nap/App Nap idle coalescing.
+        refreshTimer.tolerance = 0.5
+        self.timer = refreshTimer
 
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -165,6 +173,10 @@ final class ProcessViewModel: ObservableObject {
 
         let currentMap: [Int32: TrackedProcess] = Dictionary(uniqueKeysWithValues: processes.map { ($0.pid, $0) })
 
+        // ENERGY: forget any PID that is no longer running before re-evaluating
+        // below, so a reused PID number is never skipped by mistake.
+        ecoClampedPIDs = ecoClampedPIDs.intersection(Set(fetched.map { $0.pid }))
+
         var merged: [TrackedProcess] = []
         merged.reserveCapacity(fetched.count)
 
@@ -178,8 +190,15 @@ final class ProcessViewModel: ObservableObject {
                 if let limit = policy.throttleLimitPercent, !CPUThrottler.shared.isThrottling(pid: proc.pid) {
                     CPUThrottler.shared.setLimit(pid: proc.pid, percent: limit)
                 }
-                if policy.isEco {
-                    CoreScheduler.shared.clampToEfficiencyCores(pid: proc.pid)
+                // ENERGY: taskpolicy's E-Core clamp is sticky on a PID until explicitly
+                // reset, so re-invoking /usr/sbin/taskpolicy for every Eco-flagged app on
+                // every single 2.5s poll (forever, for as long as CoreEase runs) was a pure
+                // waste of a fork+exec per app per tick with zero behavioral benefit. Only
+                // (re-)apply it the first time we see this PID with an Eco policy.
+                if policy.isEco && !ecoClampedPIDs.contains(proc.pid) {
+                    if CoreScheduler.shared.clampToEfficiencyCores(pid: proc.pid) {
+                        ecoClampedPIDs.insert(proc.pid)
+                    }
                 }
             } else if let existing = currentMap[proc.pid] {
                 proc.isEfficiencyClamped = existing.isEfficiencyClamped
@@ -246,6 +265,7 @@ final class ProcessViewModel: ObservableObject {
 
     func clampToEco(pid: Int32, appName: String) {
         _ = CoreScheduler.shared.clampToEfficiencyCores(pid: pid)
+        ecoClampedPIDs.insert(pid)
         if let idx = processes.firstIndex(where: { $0.pid == pid }) {
             processes[idx].isEfficiencyClamped = true
         }
@@ -256,6 +276,7 @@ final class ProcessViewModel: ObservableObject {
 
     func resetToTurbo(pid: Int32, appName: String) {
         _ = CoreScheduler.shared.resetToDefaultCores(pid: pid)
+        ecoClampedPIDs.remove(pid)
         if let idx = processes.firstIndex(where: { $0.pid == pid }) {
             processes[idx].isEfficiencyClamped = false
         }

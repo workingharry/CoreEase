@@ -142,8 +142,16 @@ public final class CPUThrottler: @unchecked Sendable {
         stopThrottling(pid: pid)
 
         let clampedPercent = max(10, min(95, percent))
-        // 20ms cycle duration for smooth, stutter-free 60-120Hz ProMotion display rendering
-        let cycleDurationMs: Double = 20.0
+        // ENERGY: CoreEase only ever throttles background/non-frontmost processes
+        // (manual "Eco" policies and auto-suppression both explicitly exclude the
+        // frontmost app), so there is no ProMotion/visual-smoothness requirement
+        // to justify a 20ms SIGCONT/SIGSTOP duty cycle. At 20ms, each throttled
+        // process wakes the CPU 50 times/sec purely to flip a signal, which
+        // fights the OS's ability to reach deep idle power states. 120ms still
+        // feels instantaneous for a background process while cutting wakeups
+        // by ~6x (50/sec -> ~8.3/sec) per throttled PID, directly lowering
+        // battery draw when several apps are throttled at once.
+        let cycleDurationMs: Double = 120.0
         let workDurationMs = cycleDurationMs * (Double(clampedPercent) / 100.0)
         let sleepDurationMs = cycleDurationMs - workDurationMs
 
